@@ -1,64 +1,27 @@
 #!/usr/bin/env bash
 #
-# build.sh - builds ./lilac on a normal Linux build host, and optionally
-# publishes it as a GitHub Release asset for run.sh to install later.
+# build.sh - builds lilac and publishes it as this repo's "v1" GitHub
+# release, for run.sh to install with no arguments.
 #
-# Usage:
-#   ./scripts/build.sh                         just build ./lilac
-#   ./scripts/build.sh --static                attempt a statically linked
-#                                              binary (more likely to run
-#                                              unmodified on a ChromeOS
-#                                              device that lacks matching
-#                                              libprotobuf/libssl .so's;
-#                                              requires static libs to be
-#                                              installed - not guaranteed
-#                                              to be available)
-#   ./scripts/build.sh --release v1             also create/update a GitHub
-#                                              release tagged v1 on --repo
-#                                              and upload the binary to it
-#   ./scripts/build.sh --release v1 --repo OWNER/NAME
+# No flags: it's a public repo, there's nothing to configure. Just:
+#   ./scripts/build.sh
 #
-# Options:
-#   --static             pass -static to the linker (best effort)
-#   --release TAG         after building, create (or update) a GitHub
-#                         release at TAG and upload the binary as an asset
-#                         named --asset (default: lilac). Requires the gh
-#                         CLI, logged in with permission to the repo.
-#   --repo OWNER/NAME     repo to publish the release to (default: inferred
-#                         from the 'org' git remote, falling back to
-#                         'origin')
-#   --asset NAME           release asset name (default: lilac)
-#   -h, --help             show this help
+# Installs protobuf/openssl dev packages first if they're missing, builds
+# ./lilac, then (requires the gh CLI, logged in with push access to this
+# repo) creates or updates the "v1" release and uploads the binary to it.
 #
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+TARGET_REPO="All-Encompassing-Lord-of-the-Code/lilac"
+RELEASE_TAG="v1"
+ASSET_NAME="lilac"
+
 log()  { echo "[build] $*"; }
 err()  { echo "[build] ERROR: $*" >&2; }
 die()  { err "$*"; exit 1; }
-
-usage() {
-    sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
-    exit "${1:-0}"
-}
-
-STATIC=0
-RELEASE_TAG=""
-TARGET_REPO=""
-ASSET_NAME="lilac"
-
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --static) STATIC=1; shift ;;
-        --release) RELEASE_TAG="$2"; shift 2 ;;
-        --repo) TARGET_REPO="$2"; shift 2 ;;
-        --asset) ASSET_NAME="$2"; shift 2 ;;
-        -h|--help) usage 0 ;;
-        *) die "unknown option: $1" ;;
-    esac
-done
 
 install_packages() {
     local sudo_cmd=""
@@ -104,14 +67,7 @@ build_lilac() {
     (cd "$REPO_DIR" && make proto)
 
     log "building lilac..."
-    if [ "$STATIC" -eq 1 ]; then
-        log "--static requested: passing -static to the linker (this fails"
-        log "cleanly if static libs for protobuf/openssl/abseil aren't"
-        log "installed - that's expected on most distros)."
-        (cd "$REPO_DIR" && make LDFLAGS="-L/usr/lib -static")
-    else
-        (cd "$REPO_DIR" && make)
-    fi
+    (cd "$REPO_DIR" && make)
 
     [ -x "$REPO_DIR/lilac" ] || die "build finished but $REPO_DIR/lilac was not produced"
     log "build succeeded: $REPO_DIR/lilac"
@@ -120,33 +76,18 @@ build_lilac() {
     log "shared library dependencies of the binary you just built:"
     ldd "$REPO_DIR/lilac" 2>&1 | sed 's/^/    /' || true
     echo
-    if [ "$STATIC" -eq 0 ]; then
-        log "NOTE: this is a dynamically linked binary. For run.sh to use it"
-        log "on a ChromeOS device, that device needs matching versions of"
-        log "every library listed above (protobuf, abseil, openssl, ...)."
-        log "Stock ChromeOS does NOT ship these. Either build in an"
-        log "environment that matches your target device's userland (e.g."
-        log "via dev_install on a testimage-channel build), or retry with"
-        log "--static if you have static libs available."
-    fi
-}
-
-resolve_target_repo() {
-    [ -n "$TARGET_REPO" ] && return
-    if git -C "$REPO_DIR" remote get-url org >/dev/null 2>&1; then
-        TARGET_REPO="$(git -C "$REPO_DIR" remote get-url org | sed -E 's#.*[:/]([^/]+/[^/.]+)(\.git)?$#\1#')"
-    elif git -C "$REPO_DIR" remote get-url origin >/dev/null 2>&1; then
-        TARGET_REPO="$(git -C "$REPO_DIR" remote get-url origin | sed -E 's#.*[:/]([^/]+/[^/.]+)(\.git)?$#\1#')"
-    else
-        die "couldn't infer a target repo (no 'org' or 'origin' git remote); pass --repo OWNER/NAME"
-    fi
+    log "NOTE: this is a dynamically linked binary. For run.sh to use it on"
+    log "a ChromeOS device, that device needs matching versions of every"
+    log "library listed above (protobuf, abseil, openssl, ...). Stock"
+    log "ChromeOS does NOT ship these - build in an environment that"
+    log "matches your target device's userland (e.g. via dev_install on a"
+    log "testimage-channel build) if this doesn't just work."
 }
 
 publish_release() {
-    command -v gh >/dev/null 2>&1 || die "--release requires the gh CLI (https://cli.github.com/)"
+    command -v gh >/dev/null 2>&1 || die "publishing requires the gh CLI (https://cli.github.com/)"
     gh auth status >/dev/null 2>&1 || die "gh is not logged in (run: gh auth login)"
 
-    resolve_target_repo
     log "publishing to $TARGET_REPO, tag $RELEASE_TAG, asset name '$ASSET_NAME'"
 
     if gh release view "$RELEASE_TAG" --repo "$TARGET_REPO" >/dev/null 2>&1; then
@@ -163,13 +104,14 @@ publish_release() {
     local sha
     sha="$(sha256sum "$REPO_DIR/lilac" | awk '{print $1}')"
     log "sha256: $sha"
-    log "on the ChromeOS device, verify with:"
-    log "    ./scripts/run.sh --repo $TARGET_REPO --tag $RELEASE_TAG --asset $ASSET_NAME --sha256 $sha ..."
+    if [ "$sha" != "$(grep '^DEFAULT_SHA256=' "$SCRIPT_DIR/run.sh" | sed -E 's/^DEFAULT_SHA256="([^"]+)"/\1/')" ]; then
+        log "this does NOT match DEFAULT_SHA256 in run.sh - update it there,"
+        log "or run.sh's no-argument default will reject this binary."
+    else
+        log "matches DEFAULT_SHA256 already hardcoded in run.sh - nothing else to do."
+    fi
 }
 
 check_deps
 build_lilac
-
-if [ -n "$RELEASE_TAG" ]; then
-    publish_release
-fi
+publish_release
