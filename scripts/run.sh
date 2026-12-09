@@ -5,31 +5,35 @@
 #
 # Run AS ROOT on the ChromeOS device itself, in the dev-mode shell
 # (crosh -> shell -> sudo bash run.sh ...), with rootfs verification
-# already removed. Downloads the lilac binary from a GitHub release
-# (no build toolchain needed on the device), then sets the release
-# channel, adds the chrome flag, patches every policy.* file in
-# /var/lib/devicesettings, and (optionally) restarts the UI.
+# already removed. With NO ARGUMENTS it downloads the hardcoded release
+# binary below, auto-installing anything it needs along the way, sets the
+# release channel, adds the chrome flag, patches every policy.* file in
+# /var/lib/devicesettings, and prints how to apply it. That's the normal
+# way to run this: just `sudo bash run.sh`.
 #
 # Usage:
+#   sudo bash run.sh
 #   sudo bash run.sh [options]
 #
-# Download options:
+# Download options (only needed to override the hardcoded default below):
 #   --repo OWNER/NAME      public GitHub repo to fetch the release from
-#                         (default: All-Encompassing-Lord-of-the-Code/lilac)
-#   --tag TAG               release tag to use (default: latest)
-#   --asset NAME            release asset name (default: lilac)
+#   --tag TAG               release tag to use
+#   --asset NAME            release asset name
+#                         (passing any of --repo/--tag/--asset switches
+#                         from the hardcoded direct link to a live GitHub
+#                         API lookup, which needs python3)
 #   --sha256 HASH           verify the downloaded binary against this
-#                         sha256 before running it as root
+#                         sha256 before running it as root (defaults to
+#                         the hardcoded release's hash; cleared if you
+#                         override --repo/--tag/--asset without also
+#                         passing a new --sha256)
 #   --url URL               skip the GitHub API entirely and download the
-#                         binary straight from this URL (use this if the
-#                         device has no python3 and --install-deps couldn't
-#                         get one - copy the asset's download URL from the
-#                         release page)
+#                         binary straight from this URL
 #   --bin PATH               skip downloading; use this already-present
 #                         local binary instead
 #   --no-install-deps       don't try to auto-install missing tools
-#                         (curl, python3, sha256sum) via dev_install/emerge;
-#                         just fail if one is missing
+#                         (emerge/curl/wget/python3/sha256sum); just use
+#                         whatever's already on the device, or fail
 #
 # Deploy options (same meaning as before):
 #   --devicesettings DIR   policy directory (default: /var/lib/devicesettings)
@@ -47,14 +51,23 @@ err()  { echo "[run] ERROR: $*" >&2; }
 die()  { err "$*"; exit 1; }
 
 usage() {
-    sed -n '2,38p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,41p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
-REPO="All-Encompassing-Lord-of-the-Code/lilac"
-TAG="latest"
-ASSET_NAME="lilac"
-EXPECT_SHA256=""
+# Hardcoded default: the release published for this repo. Running with no
+# arguments at all uses this directly - no GitHub API call, no python3
+# needed, just curl (or a fallback - see download_file()).
+DEFAULT_REPO="All-Encompassing-Lord-of-the-Code/lilac"
+DEFAULT_TAG="v1"
+DEFAULT_ASSET="lilac"
+DEFAULT_URL="https://github.com/$DEFAULT_REPO/releases/download/$DEFAULT_TAG/$DEFAULT_ASSET"
+DEFAULT_SHA256="10bd1d3c600f0568229ec05fc5204cfd819c911231d1e2201d9bd4ed88397e80"
+
+REPO="$DEFAULT_REPO"
+TAG="$DEFAULT_TAG"
+ASSET_NAME="$DEFAULT_ASSET"
+EXPECT_SHA256="$DEFAULT_SHA256"
 DIRECT_URL=""
 LILAC_BIN=""
 DEVICESETTINGS_DIR="/var/lib/devicesettings"
@@ -62,13 +75,16 @@ DO_RESTART=0
 DRY_RUN=0
 ASSUME_YES=0
 INSTALL_DEPS=1
+CUSTOMIZED=0    # set once --repo/--tag/--asset is passed: switches to a
+                # live API lookup instead of the hardcoded direct link
+SHA256_EXPLICIT=0
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --repo) REPO="$2"; shift 2 ;;
-        --tag) TAG="$2"; shift 2 ;;
-        --asset) ASSET_NAME="$2"; shift 2 ;;
-        --sha256) EXPECT_SHA256="$2"; shift 2 ;;
+        --repo) REPO="$2"; CUSTOMIZED=1; shift 2 ;;
+        --tag) TAG="$2"; CUSTOMIZED=1; shift 2 ;;
+        --asset) ASSET_NAME="$2"; CUSTOMIZED=1; shift 2 ;;
+        --sha256) EXPECT_SHA256="$2"; SHA256_EXPLICIT=1; shift 2 ;;
         --url) DIRECT_URL="$2"; shift 2 ;;
         --bin) LILAC_BIN="$2"; shift 2 ;;
         --devicesettings) DEVICESETTINGS_DIR="$2"; shift 2 ;;
@@ -80,6 +96,13 @@ while [ "$#" -gt 0 ]; do
         *) die "unknown option: $1" ;;
     esac
 done
+
+# The hardcoded sha256 only matches the hardcoded release. If the user
+# pointed at a different repo/tag/asset without also giving a new hash,
+# verifying against the old one would always fail - drop it instead.
+if [ "$CUSTOMIZED" -eq 1 ] && [ "$SHA256_EXPLICIT" -eq 0 ]; then
+    EXPECT_SHA256=""
+fi
 
 confirm() {
     [ "$ASSUME_YES" -eq 1 ] && return 0
@@ -99,46 +122,102 @@ run_or_dry() {
     fi
 }
 
+# ---------------------------------------------------------------------------
+# dependencies.
+#
+# ChromeOS dev/test images can fetch packages on demand via dev_install
+# (which bootstraps emerge, Gentoo's package manager) + emerge itself.
+# Strategy for everything this script might need (curl, python3,
+# sha256sum): 1) use it if it's already there, 2) otherwise get emerge
+# working and emerge it, 3) if that's not possible (no dev_install, no
+# network to the package server, whatever), fall back to doing the same
+# job a different, more manual way instead of just giving up.
+# ---------------------------------------------------------------------------
+ensure_emerge() {
+    command -v emerge >/dev/null 2>&1 && return 0
+    [ "$INSTALL_DEPS" -eq 1 ] || return 1
+    command -v dev_install >/dev/null 2>&1 || return 1
+    log "bootstrapping dev_install to get emerge working..."
+    run_or_dry bash -c "yes | dev_install" \
+        || log "dev_install didn't exit cleanly (often fine if it's already set up); continuing"
+    [ "$DRY_RUN" -eq 1 ] && return 0
+    command -v emerge >/dev/null 2>&1
+}
+
+try_emerge() {
+    local pkg="$1"
+    [ "$INSTALL_DEPS" -eq 1 ] || return 1
+    ensure_emerge || return 1
+    log "emerging $pkg ..."
+    run_or_dry emerge "$pkg"
+}
+
+# check_deps: best-effort, up front. Doesn't fail by itself - download_file
+# and sha256_of each have their own fallback chain and only fail (clearly)
+# if truly nothing usable is available when they're actually called.
+check_deps() {
+    [ "$INSTALL_DEPS" -eq 1 ] || { log "--no-install-deps: using whatever's already on this device"; return; }
+
+    log "making sure dependencies are available (emerge, curl, ...)..."
+    if ! command -v emerge >/dev/null 2>&1; then
+        ensure_emerge || log "emerge isn't available (no dev_install on this device - not a testimage-channel build?); will fall back to whatever's already installed"
+    fi
+    command -v curl >/dev/null 2>&1 || try_emerge net-misc/curl || true
+    if [ "$CUSTOMIZED" -eq 1 ] && [ -z "$DIRECT_URL" ]; then
+        command -v python3 >/dev/null 2>&1 || try_emerge dev-lang/python || true
+    fi
+    if [ -n "$EXPECT_SHA256" ]; then
+        command -v sha256sum >/dev/null 2>&1 || try_emerge sys-apps/coreutils || true
+    fi
+}
+
+# download_file <url> <dest>: curl, else wget, else python3's urllib.
+download_file() {
+    local url="$1" dest="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fL -o "$dest" "$url" && return 0
+        die "download failed: $url"
+    fi
+    if command -v wget >/dev/null 2>&1; then
+        log "curl not available, using wget"
+        wget -qO "$dest" "$url" && return 0
+        die "download failed: $url"
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        log "curl/wget not available, using python3's urllib"
+        python3 -c 'import urllib.request,sys; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "$url" "$dest" && return 0
+        die "download failed: $url"
+    fi
+    die "no way to download $url (no curl, wget or python3 on this device, and none could be installed)"
+}
+
+# sha256_of <file>: sha256sum, else `openssl dgst`, else python3's hashlib.
+sha256_of() {
+    local f="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$f" | awk '{print $1}'
+        return 0
+    fi
+    if command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$f" | awk '{print $NF}'
+        return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$f"
+        return 0
+    fi
+    die "no way to compute a sha256 of $f (no sha256sum, openssl or python3 on this device, and none could be installed)"
+}
+
 verify_sha256() {
     local file="$1"
     [ -n "$EXPECT_SHA256" ] || return 0
-    command -v sha256sum >/dev/null 2>&1 || die "--sha256 given but sha256sum is not available on this device"
     local actual
-    actual="$(sha256sum "$file" | awk '{print $1}')"
+    actual="$(sha256_of "$file")"
     if [ "$actual" != "$EXPECT_SHA256" ]; then
         die "sha256 mismatch for $file: expected $EXPECT_SHA256, got $actual"
     fi
     log "sha256 verified: $actual"
-}
-
-# ---------------------------------------------------------------------------
-# dependencies: curl, python3 (to parse the GitHub API response), sha256sum.
-# ChromeOS dev/test images can fetch packages on demand via dev_install +
-# emerge (Gentoo's package manager); try that for anything missing instead
-# of just failing.
-# ---------------------------------------------------------------------------
-ensure_tool() {
-    local tool="$1" pkg="$2"
-    command -v "$tool" >/dev/null 2>&1 && return 0
-    [ "$INSTALL_DEPS" -eq 1 ] || die "$tool is required but not installed (and --no-install-deps was given)"
-
-    if ! command -v dev_install >/dev/null 2>&1; then
-        die "$tool is missing and this device has no dev_install (needs a testimage-channel build to fetch packages). Install $tool manually, or pass --no-install-deps and work around it (e.g. --url instead of the python3-based lookup)."
-    fi
-
-    log "$tool not found; bootstrapping dev_install and emerging $pkg ..."
-    run_or_dry bash -c "yes | dev_install" || log "dev_install bootstrap returned non-zero (may already be set up); continuing"
-    run_or_dry emerge "$pkg" || die "emerge $pkg failed; install $tool manually"
-
-    if [ "$DRY_RUN" -eq 0 ]; then
-        command -v "$tool" >/dev/null 2>&1 || die "emerged $pkg but $tool still isn't on PATH"
-    fi
-}
-
-check_deps() {
-    ensure_tool curl net-misc/curl
-    [ -n "$DIRECT_URL" ] || ensure_tool python3 dev-lang/python
-    [ -z "$EXPECT_SHA256" ] || ensure_tool sha256sum sys-apps/coreutils
 }
 
 # ---------------------------------------------------------------------------
@@ -157,12 +236,23 @@ download_binary() {
     if [ -n "$DIRECT_URL" ]; then
         log "downloading from explicit --url ..."
         if [ "$DRY_RUN" -eq 1 ]; then
-            echo "[dry-run] curl -fL -o $dest $DIRECT_URL"
+            echo "[dry-run] download_file $DIRECT_URL $dest"
             LILAC_BIN="$dest"
             return
         fi
-        curl -fL -o "$dest" "$DIRECT_URL" || die "download failed"
+        download_file "$DIRECT_URL" "$dest"
+    elif [ "$CUSTOMIZED" -eq 0 ]; then
+        log "using the hardcoded release: $DEFAULT_REPO @ $DEFAULT_TAG"
+        if [ "$DRY_RUN" -eq 1 ]; then
+            echo "[dry-run] download_file $DEFAULT_URL $dest"
+            LILAC_BIN="$dest"
+            return
+        fi
+        download_file "$DEFAULT_URL" "$dest"
     else
+        command -v python3 >/dev/null 2>&1 || die \
+            "python3 is needed to look up a custom --repo/--tag/--asset release, and it's not available on this device (and couldn't be installed). Use --url with the asset's direct download URL instead."
+
         local api="https://api.github.com/repos/$REPO/releases"
         if [ "$TAG" = "latest" ]; then
             api="$api/latest"
@@ -172,8 +262,7 @@ download_binary() {
 
         log "looking up release ($TAG) for $REPO ..."
         local release_json="/tmp/lilac-release.$$.json"
-        curl -fsSL -H "Accept: application/vnd.github+json" "$api" -o "$release_json" \
-            || die "failed to fetch release metadata from $api"
+        download_file "$api" "$release_json"
 
         local download_url resolved_tag
         download_url="$(python3 - "$release_json" "$ASSET_NAME" <<'PY'
@@ -200,12 +289,12 @@ PY
         log "found asset '$ASSET_NAME' in release $resolved_tag"
 
         if [ "$DRY_RUN" -eq 1 ]; then
-            echo "[dry-run] curl -fL -o $dest $download_url"
+            echo "[dry-run] download_file $download_url $dest"
             LILAC_BIN="$dest"
             return
         fi
 
-        curl -fL -o "$dest" "$download_url" || die "download failed"
+        download_file "$download_url" "$dest"
     fi
 
     chmod +x "$dest"

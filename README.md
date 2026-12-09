@@ -18,22 +18,32 @@ it works lmao
  - `./scripts/build.sh` builds `lilac` on a normal Linux box (installs
    protobuf/openssl dev packages if missing), and with `--release TAG` also
    publishes the binary to a GitHub release (`gh` CLI, logged in).
- - `sudo bash scripts/run.sh [--repo OWNER/NAME] [--tag TAG] [--restart]` runs
-   on the ChromeOS device itself (dev-mode shell, rootfs verification
-   already removed): auto-installs anything it needs to run (`curl`,
-   `python3`, `sha256sum`) via `dev_install`/`emerge` if missing, downloads
-   the release binary from the (public) repo, sets the release channel +
-   chrome flag, patches every `policy.*` in `/var/lib/devicesettings`, and
-   (with `--restart`) turns off wifi and restarts the UI. `--dry-run`
-   previews with no writes; `--no-install-deps` skips the auto-install and
-   just fails if something's missing; `--url` skips the GitHub API lookup
-   entirely if there's no way to get python3 on the device.
+ - on the ChromeOS device itself (dev-mode shell, rootfs verification
+   already removed), just:
+   ```
+   sudo bash run.sh
+   ```
+   With no arguments it uses a hardcoded link to this repo's published
+   release (currently tag `v1`), checked against a hardcoded sha256, so
+   it doesn't even need to call the GitHub API. It bootstraps whatever
+   it needs along the way (tries `dev_install`/`emerge` first for
+   `curl`/`python3`/`sha256sum`/`coreutils`; if that's not available or
+   doesn't work it falls back to `wget` or `python3`'s own `urllib`/
+   `hashlib` instead of just giving up), then sets the release channel +
+   chrome flag, patches every `policy.*` in `/var/lib/devicesettings`,
+   and prints how to apply it. Add `--restart` to also turn off wifi and
+   run `restart ui` automatically instead of printing the command.
+   `--dry-run` previews with no writes. Pass `--repo`/`--tag`/`--asset`
+   to point at a different release instead (switches to a live GitHub
+   API lookup, which needs python3); `--no-install-deps` to skip the
+   auto-install and just use whatever's already on the device.
+ - whenever a new release is published with `build.sh --release TAG`,
+   update `DEFAULT_TAG`/`DEFAULT_SHA256` near the top of `run.sh` to
+   match, so the no-argument default keeps pointing at the right binary.
  - the binary `build.sh` produces is dynamically linked against this
    machine's protobuf/openssl/abseil - it won't run on stock ChromeOS
    unless built in a matching environment (or linked with `--static`, if
    you have static libs for those available).
- - the GitHub repo the release lives on needs to be public for `run.sh` to
-   fetch it with no credentials involved.
 
 ## notes
  - you probably need to keep wifi off / fake network error / overwrite policies and restart ui for this to persist
