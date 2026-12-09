@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <cstring>
 #include <iterator>
-#include <openssl/evp.h>
 #include <stdio.h>
 #include <iostream>
 #include <fstream>
@@ -9,14 +8,12 @@
 #include <sys/stat.h>
 #include <filesystem>
 
+#include <openssl/evp.h>
+#include <openssl/x509.h>
+#include <openssl/err.h>
+
 #include "device_management_backend.pb.h"
 #include "chrome_device_policy.pb.h"
-#include "boringssl/install/include/openssl/evp.h"
-#include "boringssl/install/include/openssl/bn.h"
-#include "boringssl/install/include/openssl/bytestring.h"
-#include "boringssl/install/include/openssl/base.h"
-#include "boringssl/install/include/openssl/mem.h"
-#include "boringssl/install/include/openssl/rsa.h"
 
 using namespace std;
 
@@ -107,30 +104,23 @@ void help(int exitcode) {
 }
 
 void sign(uint8_t const key[], size_t keySize, std::string data, std::string* const signature, std::string* pubkey) {
-    CBS cbs;
-    CBS_init(&cbs, key, keySize);
-    EVP_PKEY* pkey = EVP_parse_private_key(&cbs);
-    if (!pkey || CBS_len(&cbs) != 0 || EVP_PKEY_id(pkey) != EVP_PKEY_RSA) {
+    // Plain OpenSSL (no BoringSSL needed): parse the DER PKCS8 private key.
+    const uint8_t* keyp = key;
+    EVP_PKEY* pkey = d2i_AutoPrivateKey(nullptr, &keyp, keySize);
+    if (!pkey || keyp != key + keySize || EVP_PKEY_id(pkey) != EVP_PKEY_RSA) {
         std::cerr << "sign: failed to create private key" << std::endl;
         exit(1);
     }
 
-    std::vector<uint8_t> pubkey_vec;
-    uint8_t *der;
-    size_t der_len;
-    bssl::ScopedCBB cbb;
-    if (!CBB_init(cbb.get(), 0) ||
-        !EVP_marshal_public_key(cbb.get(), pkey) ||
-        !CBB_finish(cbb.get(), &der, &der_len)) {
+    // Marshal the matching DER SubjectPublicKeyInfo.
+    uint8_t* der = nullptr;
+    int der_len = i2d_PUBKEY(pkey, &der);
+    if (der_len <= 0 || !der) {
         std::cerr << "sign: failed to create public key" << std::endl;
         exit(1);
     }
-    pubkey_vec.assign(der, der + der_len);
+    pubkey->assign(reinterpret_cast<const char*>(der), der_len);
     OPENSSL_free(der);
-
-    pubkey->assign(std::string(reinterpret_cast<const char*>(pubkey_vec.data()), pubkey_vec.size()));
-
-
 
     const EVP_MD* const digest = EVP_sha1();
     EVP_MD_CTX *context = EVP_MD_CTX_new();
@@ -159,8 +149,8 @@ void sign(uint8_t const key[], size_t keySize, std::string data, std::string* co
     }
     signature_bytes.resize(lenSig);
     signature->assign(reinterpret_cast<const char*>(signature_bytes.data()),signature_bytes.size());
-    OPENSSL_free(context);
-    OPENSSL_free(pkey);
+    EVP_MD_CTX_free(context);
+    EVP_PKEY_free(pkey);
 }
 
 void info(enterprise_management::ChromeDeviceSettingsProto* CDSP) {

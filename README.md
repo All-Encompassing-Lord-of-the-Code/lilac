@@ -4,12 +4,9 @@ it works lmao
 [blog post](https://www.r58playz.dev/post/lilac-the-device-policy-story)
 
 ## build instructions
- - build `boringssl` - source included just clear `boringssl/build` folder and then install to `boringssl/install`
- - install `protobuf`
- - build the protobuf files - `protoc -I proto proto/* --cpp_out=.`
+ - install `protobuf` and `openssl` (plain system OpenSSL, no BoringSSL build needed)
+ - build the protobuf files - `make proto` (or `protoc -I proto proto/* --cpp_out=.`)
  - run `make`
-
-You may need to set `LD_LIBRARY_PATH=boringssl/install/lib` to run lilac.
 
 ## run instructions
  - change the release channel to `testimage-channel` in `/etc/lsb-release`
