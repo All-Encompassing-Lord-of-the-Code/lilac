@@ -14,21 +14,22 @@
 #   sudo bash run.sh [options]
 #
 # Download options:
-#   --repo OWNER/NAME      GitHub repo to fetch the release from
+#   --repo OWNER/NAME      public GitHub repo to fetch the release from
 #                         (default: All-Encompassing-Lord-of-the-Code/lilac)
 #   --tag TAG               release tag to use (default: latest)
 #   --asset NAME            release asset name (default: lilac)
-#   --token TOKEN           GitHub token, needed if the repo is private.
-#                         Can also be set via the GH_TOKEN env var.
 #   --sha256 HASH           verify the downloaded binary against this
 #                         sha256 before running it as root
 #   --url URL               skip the GitHub API entirely and download the
 #                         binary straight from this URL (use this if the
-#                         device has no python3, which the normal asset
-#                         lookup needs to parse the release's JSON - copy
-#                         the asset's download URL from the release page)
+#                         device has no python3 and --install-deps couldn't
+#                         get one - copy the asset's download URL from the
+#                         release page)
 #   --bin PATH               skip downloading; use this already-present
 #                         local binary instead
+#   --no-install-deps       don't try to auto-install missing tools
+#                         (curl, python3, sha256sum) via dev_install/emerge;
+#                         just fail if one is missing
 #
 # Deploy options (same meaning as before):
 #   --devicesettings DIR   policy directory (default: /var/lib/devicesettings)
@@ -53,7 +54,6 @@ usage() {
 REPO="All-Encompassing-Lord-of-the-Code/lilac"
 TAG="latest"
 ASSET_NAME="lilac"
-TOKEN="${GH_TOKEN:-}"
 EXPECT_SHA256=""
 DIRECT_URL=""
 LILAC_BIN=""
@@ -61,13 +61,13 @@ DEVICESETTINGS_DIR="/var/lib/devicesettings"
 DO_RESTART=0
 DRY_RUN=0
 ASSUME_YES=0
+INSTALL_DEPS=1
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --repo) REPO="$2"; shift 2 ;;
         --tag) TAG="$2"; shift 2 ;;
         --asset) ASSET_NAME="$2"; shift 2 ;;
-        --token) TOKEN="$2"; shift 2 ;;
         --sha256) EXPECT_SHA256="$2"; shift 2 ;;
         --url) DIRECT_URL="$2"; shift 2 ;;
         --bin) LILAC_BIN="$2"; shift 2 ;;
@@ -75,6 +75,7 @@ while [ "$#" -gt 0 ]; do
         --restart) DO_RESTART=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         --yes) ASSUME_YES=1; shift ;;
+        --no-install-deps) INSTALL_DEPS=0; shift ;;
         -h|--help) usage 0 ;;
         *) die "unknown option: $1" ;;
     esac
@@ -111,6 +112,36 @@ verify_sha256() {
 }
 
 # ---------------------------------------------------------------------------
+# dependencies: curl, python3 (to parse the GitHub API response), sha256sum.
+# ChromeOS dev/test images can fetch packages on demand via dev_install +
+# emerge (Gentoo's package manager); try that for anything missing instead
+# of just failing.
+# ---------------------------------------------------------------------------
+ensure_tool() {
+    local tool="$1" pkg="$2"
+    command -v "$tool" >/dev/null 2>&1 && return 0
+    [ "$INSTALL_DEPS" -eq 1 ] || die "$tool is required but not installed (and --no-install-deps was given)"
+
+    if ! command -v dev_install >/dev/null 2>&1; then
+        die "$tool is missing and this device has no dev_install (needs a testimage-channel build to fetch packages). Install $tool manually, or pass --no-install-deps and work around it (e.g. --url instead of the python3-based lookup)."
+    fi
+
+    log "$tool not found; bootstrapping dev_install and emerging $pkg ..."
+    run_or_dry bash -c "yes | dev_install" || log "dev_install bootstrap returned non-zero (may already be set up); continuing"
+    run_or_dry emerge "$pkg" || die "emerge $pkg failed; install $tool manually"
+
+    if [ "$DRY_RUN" -eq 0 ]; then
+        command -v "$tool" >/dev/null 2>&1 || die "emerged $pkg but $tool still isn't on PATH"
+    fi
+}
+
+check_deps() {
+    ensure_tool curl net-misc/curl
+    [ -n "$DIRECT_URL" ] || ensure_tool python3 dev-lang/python
+    [ -z "$EXPECT_SHA256" ] || ensure_tool sha256sum sys-apps/coreutils
+}
+
+# ---------------------------------------------------------------------------
 # download the lilac binary
 # ---------------------------------------------------------------------------
 download_binary() {
@@ -121,24 +152,17 @@ download_binary() {
         return
     fi
 
-    command -v curl >/dev/null 2>&1 || die "curl is required to download the release asset (and no --bin was given)"
-
     local dest="/tmp/lilac.$$"
-    local auth_header=()
-    [ -n "$TOKEN" ] && auth_header=(-H "Authorization: Bearer $TOKEN")
 
     if [ -n "$DIRECT_URL" ]; then
         log "downloading from explicit --url ..."
         if [ "$DRY_RUN" -eq 1 ]; then
-            echo "[dry-run] curl -fL ${auth_header[*]:-} -o $dest $DIRECT_URL"
+            echo "[dry-run] curl -fL -o $dest $DIRECT_URL"
             LILAC_BIN="$dest"
             return
         fi
-        curl -fL "${auth_header[@]}" -o "$dest" "$DIRECT_URL" || die "download failed"
+        curl -fL -o "$dest" "$DIRECT_URL" || die "download failed"
     else
-        command -v python3 >/dev/null 2>&1 || die \
-            "python3 is not available on this device, which the normal release lookup needs to parse GitHub's API response. Use --url with the asset's direct download URL instead (copy it from the release page on github.com)."
-
         local api="https://api.github.com/repos/$REPO/releases"
         if [ "$TAG" = "latest" ]; then
             api="$api/latest"
@@ -148,11 +172,11 @@ download_binary() {
 
         log "looking up release ($TAG) for $REPO ..."
         local release_json="/tmp/lilac-release.$$.json"
-        curl -fsSL "${auth_header[@]}" -H "Accept: application/vnd.github+json" "$api" -o "$release_json" \
-            || die "failed to fetch release metadata from $api (private repo? pass --token)"
+        curl -fsSL -H "Accept: application/vnd.github+json" "$api" -o "$release_json" \
+            || die "failed to fetch release metadata from $api"
 
-        local asset_info
-        asset_info="$(python3 - "$release_json" "$ASSET_NAME" <<'PY'
+        local download_url resolved_tag
+        download_url="$(python3 - "$release_json" "$ASSET_NAME" <<'PY'
 import json, sys
 with open(sys.argv[1]) as f:
     data = json.load(f)
@@ -162,8 +186,7 @@ if "message" in data and "assets" not in data:
 name = sys.argv[2]
 for a in data.get("assets", []):
     if a["name"] == name:
-        print(a["url"])
-        print(a.get("browser_download_url", ""))
+        print(a["browser_download_url"])
         print(data.get("tag_name", ""))
         sys.exit(0)
 sys.stderr.write("no asset named %r in this release\n" % name)
@@ -172,27 +195,17 @@ PY
 )" || die "couldn't find asset '$ASSET_NAME' in the $TAG release of $REPO"
         rm -f "$release_json"
 
-        local asset_api_url browser_url resolved_tag
-        asset_api_url="$(sed -n 1p <<<"$asset_info")"
-        browser_url="$(sed -n 2p <<<"$asset_info")"
-        resolved_tag="$(sed -n 3p <<<"$asset_info")"
+        resolved_tag="$(sed -n 2p <<<"$download_url")"
+        download_url="$(sed -n 1p <<<"$download_url")"
         log "found asset '$ASSET_NAME' in release $resolved_tag"
 
         if [ "$DRY_RUN" -eq 1 ]; then
-            echo "[dry-run] curl -fL ${auth_header[*]:-} -H 'Accept: application/octet-stream' -o $dest $asset_api_url"
+            echo "[dry-run] curl -fL -o $dest $download_url"
             LILAC_BIN="$dest"
             return
         fi
 
-        # The asset's "api url" + Accept: application/octet-stream works for
-        # both public and private repos (given a token for private ones);
-        # the plain browser_download_url only works unauthenticated on
-        # public repos.
-        if ! curl -fL "${auth_header[@]}" -H "Accept: application/octet-stream" -o "$dest" "$asset_api_url"; then
-            [ -n "$browser_url" ] || die "download failed and no fallback URL available"
-            log "asset-api download failed, retrying with browser_download_url (only works for public repos)..."
-            curl -fL -o "$dest" "$browser_url" || die "download failed"
-        fi
+        curl -fL -o "$dest" "$download_url" || die "download failed"
     fi
 
     chmod +x "$dest"
@@ -325,6 +338,7 @@ restart_ui() {
 main() {
     [ "$(id -u)" -eq 0 ] || die "run.sh must be run as root (sudo bash $0 ...)"
 
+    check_deps
     download_binary
     log "using lilac binary: $LILAC_BIN"
 
